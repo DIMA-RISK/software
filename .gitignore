@@ -1,0 +1,19 @@
+# Build output
+/bin/
+
+# Job output dirs
+/ewnaf-out/
+/tmp/
+
+# Test binaries
+*.test
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+
+# Never ignore go.sum — it must be committed
