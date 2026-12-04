@@ -89,7 +89,12 @@ func (r *Runner) Execute(ctx context.Context) (*models.ScanResult, map[string]st
 		if err := scanRunner.RunPipeline(ctx, phase, boot.Topo, boot.Session); err != nil {
 			return nil, nil, fmt.Errorf("scanners: %w", err)
 		}
-		scanner.StubResult(boot.Session, phase)
+	}
+	coverage := scanRunner.Coverage()
+	if !coverage.Complete {
+		slog.Warn("scan coverage incomplete",
+			"ran", coverage.Ran, "missing", coverage.Missing, "needs_root", coverage.NeedsRoot,
+			"failed", coverage.Failed, "ratio", coverage.Ratio)
 	}
 
 	score := scoring.Compute(boot.Topo, findings)
@@ -105,6 +110,7 @@ func (r *Runner) Execute(ctx context.Context) (*models.ScanResult, map[string]st
 		Topology:  boot.Topo,
 		Findings:  findings,
 		Score:     score,
+		Coverage:  coverage,
 	}
 
 	boot.Session.SetPhase("export")

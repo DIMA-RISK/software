@@ -1,6 +1,8 @@
 package scoring
 
 import (
+	"math"
+	"sort"
 	"strings"
 
 	"github.com/bahaaaljuboori/ewnaf/internal/models"
@@ -52,14 +54,46 @@ func Compute(topo *models.Topology, findings []models.Finding) models.ScoreRepor
 			}
 		}
 	}
+	scores := make([]float64, 0, len(byHost))
 	if len(hosts) > 0 {
-		overall = overall / float64(len(hosts))
+		for _, h := range hosts {
+			scores = append(scores, byHost[h.Key])
+		}
+	} else {
+		for _, v := range byHost {
+			scores = append(scores, v)
+		}
+	}
+	mean := 0.0
+	if len(scores) > 0 {
+		mean = overall / float64(len(scores))
 	}
 
 	return models.ScoreReport{
-		Overall:       overall,
+		Overall:       TopDecileMean(scores),
+		Mean:          mean,
+		Method:        "top_decile_mean",
 		ByHost:        byHost,
 		ByCategory:    byCategory,
 		HighRiskCount: highRisk,
 	}
+}
+
+// TopDecileMean averages the worst 10% of host scores (at least one host), so a
+// single critical host is not diluted by many clean ones the way a plain mean is.
+func TopDecileMean(scores []float64) float64 {
+	if len(scores) == 0 {
+		return 0
+	}
+	sorted := append([]float64(nil), scores...)
+	sort.Sort(sort.Reverse(sort.Float64Slice(sorted)))
+	n := int(math.Ceil(float64(len(sorted)) * 0.10))
+	if n < 1 {
+		n = 1
+	}
+	sum := 0.0
+	for _, v := range sorted[:n] {
+		sum += v
+	}
+	return sum / float64(n)
 }

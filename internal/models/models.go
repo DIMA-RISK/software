@@ -208,11 +208,30 @@ type ScanResult struct {
 	Topology  *Topology     `json:"topology"`
 	Findings  []Finding     `json:"findings"`
 	Score     ScoreReport   `json:"score"`
+	Coverage  Coverage      `json:"coverage"`
+}
+
+// Coverage records which external scanner tools actually ran, so a quiet report
+// can be told apart from a scan that never really happened (tools missing,
+// blocked by policy, needing root, or failing).
+type Coverage struct {
+	Planned       int      `json:"planned"`
+	Ran           []string `json:"ran"`
+	Missing       []string `json:"missing"`
+	PolicySkipped []string `json:"policy_skipped"`
+	NeedsRoot     []string `json:"needs_root"`
+	Failed        []string `json:"failed"`
+	NoTargets     []string `json:"no_targets"`
+	// Ratio = ran / (planned - policy_skipped); 0 when nothing was eligible.
+	Ratio    float64 `json:"ratio"`
+	Complete bool    `json:"complete"`
 }
 
 // ScoreReport summarizes risk scoring output.
 type ScoreReport struct {
 	Overall       float64            `json:"overall"`
+	Mean          float64            `json:"mean"`
+	Method        string             `json:"method"`
 	ByHost        map[string]float64 `json:"by_host"`
 	ByCategory    map[string]float64 `json:"by_category"`
 	HighRiskCount int                `json:"high_risk_count"`

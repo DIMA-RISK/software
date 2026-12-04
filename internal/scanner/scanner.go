@@ -23,12 +23,57 @@ const (
 
 // Runner executes external tools when policy permits.
 type Runner struct {
-	policy *policy.Engine
-	jobs   int
+	policy   *policy.Engine
+	jobs     int
+	coverage models.Coverage
+	// lookPath is swappable in tests; defaults to exec.LookPath.
+	lookPath func(string) (string, error)
 }
 
+// Tool outcomes recorded in the coverage report.
+const (
+	outcomeRan       = "ran"
+	outcomeMissing   = "missing"
+	outcomeNeedsRoot = "needs_root"
+	outcomeNoTargets = "no_targets"
+	outcomeFailed    = "failed"
+)
+
 func NewRunner(eng *policy.Engine, jobs int) *Runner {
-	return &Runner{policy: eng, jobs: jobs}
+	return &Runner{policy: eng, jobs: jobs, lookPath: exec.LookPath}
+}
+
+// Coverage returns what actually ran across all phases so far, with Ratio and
+// Complete filled in. A scan is Complete only if every eligible tool ran.
+func (r *Runner) Coverage() models.Coverage {
+	c := r.coverage
+	for _, l := range []*[]string{&c.Ran, &c.Missing, &c.PolicySkipped, &c.NeedsRoot, &c.Failed, &c.NoTargets} {
+		if *l == nil {
+			*l = []string{} // JSON [] instead of null, easier for the app
+		}
+	}
+	eligible := c.Planned - len(c.PolicySkipped)
+	if eligible > 0 {
+		c.Ratio = float64(len(c.Ran)) / float64(eligible)
+	}
+	c.Complete = eligible > 0 && len(c.Ran) == eligible
+	return c
+}
+
+func (r *Runner) record(tool models.Tool, outcome string) {
+	name := string(tool)
+	switch outcome {
+	case outcomeRan:
+		r.coverage.Ran = append(r.coverage.Ran, name)
+	case outcomeMissing:
+		r.coverage.Missing = append(r.coverage.Missing, name)
+	case outcomeNeedsRoot:
+		r.coverage.NeedsRoot = append(r.coverage.NeedsRoot, name)
+	case outcomeNoTargets:
+		r.coverage.NoTargets = append(r.coverage.NoTargets, name)
+	default:
+		r.coverage.Failed = append(r.coverage.Failed, name)
+	}
 }
 
 // RunPipeline executes allowed scanner tools in governed order.
@@ -39,15 +84,25 @@ func (r *Runner) RunPipeline(ctx context.Context, phase Phase, topo *models.Topo
 	session.SetPhase(fmt.Sprintf("scanners_phase_%d", phase))
 
 	tools := r.toolsForPhase(phase)
+	ranAny := false
 	for _, tool := range tools {
+		r.coverage.Planned++
 		entry, err := r.policy.AllowTool(tool)
 		if err != nil {
 			slog.Info("scanner skipped by policy", "tool", tool, "reason", err)
+			r.coverage.PolicySkipped = append(r.coverage.PolicySkipped, string(tool))
 			continue
 		}
-		if err := r.invoke(ctx, tool, entry, topo); err != nil {
+		outcome, err := r.invoke(ctx, tool, entry, topo)
+		if err != nil {
 			slog.Warn("scanner invocation failed", "tool", tool, "error", err)
 		}
+		r.record(tool, outcome)
+		ranAny = ranAny || outcome == outcomeRan
+	}
+	if !ranAny {
+		// Nothing really ran in this phase: say so instead of looking like a clean pass.
+		StubResult(session, phase)
 	}
 	return nil
 }
@@ -65,14 +120,18 @@ func (r *Runner) toolsForPhase(phase Phase) []models.Tool {
 	}
 }
 
-func (r *Runner) invoke(ctx context.Context, tool models.Tool, entry policy.MatrixEntry, topo *models.Topology) error {
-	if _, err := exec.LookPath(string(tool)); err != nil {
-		slog.Info("external tool not installed", "tool", tool)
-		return nil
+func (r *Runner) invoke(ctx context.Context, tool models.Tool, entry policy.MatrixEntry, topo *models.Topology) (string, error) {
+	lookPath := r.lookPath
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	if _, err := lookPath(string(tool)); err != nil {
+		slog.Warn("external tool not installed; scan coverage reduced", "tool", tool)
+		return outcomeMissing, nil
 	}
 	if entry.RequiresRoot {
-		slog.Info("tool requires elevated privileges; skipping in unprivileged Go port", "tool", tool)
-		return nil
+		slog.Warn("tool requires elevated privileges; skipping in unprivileged Go port", "tool", tool)
+		return outcomeNeedsRoot, nil
 	}
 
 	targets := make([]string, 0, len(topo.Hosts()))
@@ -80,17 +139,17 @@ func (r *Runner) invoke(ctx context.Context, tool models.Tool, entry policy.Matr
 		targets = append(targets, h.Key)
 	}
 	if len(targets) == 0 {
-		return nil
+		return outcomeNoTargets, nil
 	}
 
 	args := r.buildArgs(tool, targets)
 	cmd := exec.CommandContext(ctx, string(tool), args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("%s: %w: %s", tool, err, strings.TrimSpace(string(out)))
+		return outcomeFailed, fmt.Errorf("%s: %w: %s", tool, err, strings.TrimSpace(string(out)))
 	}
 	slog.Info("scanner completed", "tool", tool, "bytes", len(out))
-	return nil
+	return outcomeRan, nil
 }
 
 func (r *Runner) buildArgs(tool models.Tool, targets []string) []string {
