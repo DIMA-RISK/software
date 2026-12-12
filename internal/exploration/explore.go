@@ -2,13 +2,15 @@ package exploration
 
 import (
 	"context"
+	"crypto/tls"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 
 	"github.com/bahaaaljuboori/ewnaf/internal/models"
 	"github.com/bahaaaljuboori/ewnaf/internal/policy"
-	"github.com/bahaaaljuboori/ewnaf/internal/probe"
 )
 
 // Run performs post-freeze exploration allowed by policy (HTTP probes via stdlib).
@@ -28,27 +30,27 @@ func Run(ctx context.Context, topo *models.Topology, eng *policy.Engine, session
 	}
 	_ = entry
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	commonPorts := []int{80, 443, 8080, 8443}
+	// Probe only, never trust: certificate checks are off so self-signed or
+	// expired certs still get recorded instead of hiding the service.
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // observation only
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 
 	for _, h := range topo.Hosts() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ports := probe.ValidateReachability(ctx, h, commonPorts)
-		if len(ports) == 0 {
-			continue
-		}
-		h.Ports = append(h.Ports, ports...)
-		for _, p := range ports {
-			if p.Number != 80 && p.Number != 443 && p.Number != 8080 && p.Number != 8443 {
+		changed := false
+		for i, p := range h.Ports {
+			scheme := webScheme(p)
+			if scheme == "" {
 				continue
 			}
-			scheme := "http"
-			if p.Number == 443 || p.Number == 8443 {
-				scheme = "https"
-			}
-			url := scheme + "://" + h.IP.String()
+			url := fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(h.IP.String(), fmt.Sprint(p.Number)))
 			req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
 			if err != nil {
 				continue
@@ -58,11 +60,34 @@ func Run(ctx context.Context, topo *models.Topology, eng *policy.Engine, session
 				continue
 			}
 			_ = resp.Body.Close()
-			session.Blackboard["http_probe_"+h.Key] = resp.StatusCode
+			session.Blackboard[fmt.Sprintf("http_probe_%s_%d", h.Key, p.Number)] = resp.StatusCode
+			if h.Ports[i].Service == "" {
+				h.Ports[i].Service = scheme
+				changed = true
+			}
 		}
-		topo.UpsertHost(h)
+		if changed {
+			topo.UpsertHost(h)
+		}
 	}
 
 	slog.Info("exploration complete")
 	return nil
+}
+
+// webScheme returns "http"/"https" for ports that look like web services, else "".
+func webScheme(p models.Port) string {
+	switch p.Service {
+	case "https":
+		return "https"
+	case "http", "http-proxy":
+		return "http"
+	}
+	switch p.Number {
+	case 443, 4443, 8443:
+		return "https"
+	case 80, 8000, 8008, 8080, 8081, 8888:
+		return "http"
+	}
+	return ""
 }

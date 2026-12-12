@@ -27,7 +27,7 @@ func New(cfg models.Config) *Runner {
 	return &Runner{cfg: cfg}
 }
 
-// Execute runs: bootstrap → preflight → probe_topology → discover → audits →
+// Execute runs: bootstrap → preflight → probe_topology → port_scan → discover → audits →
 // freeze_context → exploration → phase_x → scanners → scoring → export.
 func (r *Runner) Execute(ctx context.Context) (*models.ScanResult, map[string]string, error) {
 	started := time.Now().UTC()
@@ -56,6 +56,11 @@ func (r *Runner) Execute(ctx context.Context) (*models.ScanResult, map[string]st
 
 	if err := probe.Topology(ctx, boot.Topo, boot.Policy, boot.Session); err != nil {
 		return nil, nil, fmt.Errorf("probe_topology: %w", err)
+	}
+
+	// Port scan BEFORE audits: the audits judge open ports, so they need them.
+	if err := probe.ScanTopology(ctx, boot.Topo, boot.Policy, boot.Session); err != nil {
+		return nil, nil, fmt.Errorf("port_scan: %w", err)
 	}
 
 	if err := topology.Discover(ctx, boot.Topo, boot.Session); err != nil {
@@ -90,6 +95,8 @@ func (r *Runner) Execute(ctx context.Context) (*models.ScanResult, map[string]st
 			return nil, nil, fmt.Errorf("scanners: %w", err)
 		}
 	}
+	// External tools can find more ports and vulnerabilities: add their findings.
+	findings = append(findings, scanRunner.Findings()...)
 	coverage := scanRunner.Coverage()
 	if !coverage.Complete {
 		slog.Warn("scan coverage incomplete",

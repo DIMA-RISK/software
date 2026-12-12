@@ -74,8 +74,13 @@ func expandTargets(subnet string, mode models.ScanMode) ([]models.Host, error) {
 		return hosts, nil
 	}
 
-	// Standard/deep: enumerate (not full /24 sweep) to stay non-destructive in Go port.
-	for _, ip := range sampleNetwork(network, 8) {
+	// Standard: up to a /24 worth of hosts; deep: up to a /22. Hosts with nothing
+	// open are dropped after the port scan, so a sweep adds no noise.
+	limit := 256
+	if mode == models.ModeDeep {
+		limit = 1024
+	}
+	for _, ip := range sampleNetwork(network, limit) {
 		hosts = append(hosts, hostFromIP(ip))
 	}
 	return hosts, nil
@@ -106,11 +111,10 @@ func sampleNetwork(network *net.IPNet, max int) []net.IP {
 		return networkAnchors(network)
 	}
 	var out []net.IP
-	for i := 1; i < 254 && len(out) < max; i++ {
-		candidate := incrementIPv4(ip, i)
-		if network.Contains(candidate) {
-			out = append(out, candidate)
-		}
+	ones, bits := network.Mask.Size()
+	size := 1 << uint(bits-ones)                    // addresses in the network
+	for i := 1; i < size-1 && len(out) < max; i++ { // skip network + broadcast
+		out = append(out, incrementIPv4(ip, i))
 	}
 	if len(out) == 0 {
 		out = networkAnchors(network)

@@ -1,15 +1,19 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"os/exec"
 	"strings"
 	"time"
 
+	"github.com/bahaaaljuboori/ewnaf/internal/audit"
 	"github.com/bahaaaljuboori/ewnaf/internal/models"
 	"github.com/bahaaaljuboori/ewnaf/internal/policy"
+	"github.com/bahaaaljuboori/ewnaf/internal/probe"
 )
 
 // Phase represents the three governed scanner integration phases from EWNAF docs.
@@ -26,6 +30,7 @@ type Runner struct {
 	policy   *policy.Engine
 	jobs     int
 	coverage models.Coverage
+	findings []models.Finding
 	// lookPath is swappable in tests; defaults to exec.LookPath.
 	lookPath func(string) (string, error)
 }
@@ -78,8 +83,10 @@ func (r *Runner) record(tool models.Tool, outcome string) {
 
 // RunPipeline executes allowed scanner tools in governed order.
 func (r *Runner) RunPipeline(ctx context.Context, phase Phase, topo *models.Topology, session *models.SessionState) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	if ctx.Err() != nil {
+		// Out of time: skip remaining phases but still let the pipeline export.
+		slog.Warn("scanner phase skipped: out of time", "phase", phase)
+		return nil
 	}
 	session.SetPhase(fmt.Sprintf("scanners_phase_%d", phase))
 
@@ -142,25 +149,155 @@ func (r *Runner) invoke(ctx context.Context, tool models.Tool, entry policy.Matr
 		return outcomeNoTargets, nil
 	}
 
-	args := r.buildArgs(tool, targets)
-	cmd := exec.CommandContext(ctx, string(tool), args...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return outcomeFailed, fmt.Errorf("%s: %w: %s", tool, err, strings.TrimSpace(string(out)))
+	// Each tool gets its own budget and the pipeline keeps a reserve to score and
+	// export, so one slow tool can never cost the whole report.
+	toolCtx, cancel := context.WithTimeout(ctx, toolBudget(ctx, tool))
+	defer cancel()
+	args := r.buildArgs(tool)
+	cmd := exec.CommandContext(toolCtx, string(tool), args...)
+	// Every tool here reads its targets from stdin, one per line.
+	cmd.Stdin = strings.NewReader(strings.Join(r.stdinTargets(tool, topo), "\n") + "\n")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		if toolCtx.Err() != nil && ctx.Err() == nil {
+			// Timed out: keep whatever it reported before the cut-off.
+			added := r.ingest(tool, stdout.Bytes(), topo)
+			slog.Warn("scanner hit its time budget; partial results kept", "tool", tool, "new_results", added)
+			return outcomeFailed, nil
+		}
+		return outcomeFailed, fmt.Errorf("%s: %w: %s", tool, err, lastLine(stderr.String()))
 	}
-	slog.Info("scanner completed", "tool", tool, "bytes", len(out))
+	added := r.ingest(tool, stdout.Bytes(), topo)
+	slog.Info("scanner completed", "tool", tool, "bytes", stdout.Len(), "new_results", added)
 	return outcomeRan, nil
 }
 
-func (r *Runner) buildArgs(tool models.Tool, targets []string) []string {
-	switch tool {
-	case models.ToolHTTPX:
-		return append([]string{"-silent", "-status-code"}, targets...)
-	case models.ToolNaabu:
-		return []string{"-host", strings.Join(targets, ","), "-silent"}
-	default:
-		return targets
+// toolTimeouts caps each external tool.
+var toolTimeouts = map[models.Tool]time.Duration{
+	models.ToolNaabu:  5 * time.Minute,
+	models.ToolHTTPX:  3 * time.Minute,
+	models.ToolNuclei: 10 * time.Minute,
+}
+
+// exportReserve is kept free at the end of the overall deadline for scoring/export.
+const exportReserve = time.Minute
+
+func toolBudget(ctx context.Context, tool models.Tool) time.Duration {
+	budget, ok := toolTimeouts[tool]
+	if !ok {
+		budget = 5 * time.Minute
 	}
+	if dl, ok := ctx.Deadline(); ok {
+		if left := time.Until(dl) - exportReserve; left < budget {
+			budget = left
+		}
+	}
+	if budget < time.Second {
+		budget = time.Second
+	}
+	return budget
+}
+
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	return lines[len(lines)-1]
+}
+
+// buildArgs: non-root, non-intrusive settings for each tool.
+func (r *Runner) buildArgs(tool models.Tool) []string {
+	switch tool {
+	case models.ToolNaabu:
+		// connect scan (no raw sockets / root), top 1000 ports, gentle rate
+		return []string{"-silent", "-json", "-scan-type", "c", "-top-ports", "1000", "-rate", "100"}
+	case models.ToolHTTPX:
+		return []string{"-silent", "-json", "-no-color"}
+	case models.ToolNuclei:
+		// -as: only templates matching the detected tech stack (minutes, not hours).
+		// No DoS, fuzzing, brute force or intrusive templates; rate-limited.
+		return []string{"-silent", "-jsonl", "-no-color", "-disable-update-check", "-as",
+			"-severity", "low,medium,high,critical",
+			"-exclude-tags", "dos,fuzz,intrusive,bruteforce,brute-force",
+			"-rate-limit", "50", "-timeout", "5", "-retries", "0", "-max-host-error", "15"}
+	default:
+		return nil
+	}
+}
+
+// stdinTargets: hosts for port scanners, host:port for HTTP/template scanners.
+func (r *Runner) stdinTargets(tool models.Tool, topo *models.Topology) []string {
+	var out []string
+	for _, h := range topo.Hosts() {
+		if tool == models.ToolNaabu || len(h.Ports) == 0 {
+			out = append(out, h.Key)
+			continue
+		}
+		for _, p := range h.Ports {
+			out = append(out, net.JoinHostPort(h.IP.String(), fmt.Sprint(p.Number)))
+		}
+	}
+	return out
+}
+
+// Findings returns findings produced from external tool output.
+func (r *Runner) Findings() []models.Finding { return r.findings }
+
+// ingest parses a tool's output into the topology and findings. Returns how many
+// new ports/findings it produced.
+func (r *Runner) ingest(tool models.Tool, out []byte, topo *models.Topology) int {
+	switch tool {
+	case models.ToolNaabu:
+		added := 0
+		for host, ports := range ParseNaabu(out) {
+			h, ok := topo.GetHost(host)
+			if !ok {
+				continue // never add hosts outside the scope we were given
+			}
+			before := map[int]bool{}
+			for _, p := range h.Ports {
+				before[p.Number] = true
+			}
+			var fresh []models.Port
+			for _, p := range ports {
+				if !before[p.Number] {
+					p.Service = probe.ServiceForPort(p.Number)
+					fresh = append(fresh, p)
+				}
+			}
+			if len(fresh) == 0 {
+				continue
+			}
+			h.Ports = probe.MergePorts(h.Ports, fresh)
+			topo.UpsertHost(h)
+			r.findings = append(r.findings, audit.ExposureFindings(h, fresh)...)
+			added += len(fresh)
+		}
+		return added
+	case models.ToolNuclei:
+		fs := ParseNuclei(out, topo)
+		r.findings = append(r.findings, fs...)
+		return len(fs)
+	case models.ToolHTTPX:
+		n := 0
+		for _, rec := range ParseHTTPX(out) {
+			h, ok := topo.GetHost(rec.Host)
+			if !ok {
+				continue
+			}
+			for i := range h.Ports {
+				if h.Ports[i].Number == rec.Port {
+					h.Ports[i].Service = rec.Scheme
+					if rec.Title != "" || rec.Server != "" {
+						h.Ports[i].Banner = strings.TrimSpace(fmt.Sprintf("%d %s %s", rec.Status, rec.Server, rec.Title))
+					}
+					n++
+				}
+			}
+			topo.UpsertHost(h)
+		}
+		return n
+	}
+	return 0
 }
 
 // AvailableTools returns which configured tools exist on PATH and are policy-allowed.
