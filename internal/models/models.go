@@ -59,6 +59,7 @@ type Port struct {
 	Protocol string `json:"protocol"`
 	Service  string `json:"service,omitempty"`
 	State    string `json:"state"`
+	Banner   string `json:"banner,omitempty"`
 }
 
 // Host aggregates per-host audit state (mirrors bash associative arrays).
@@ -116,6 +117,13 @@ func (t *Topology) UpsertHost(h Host) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.Nodes[h.Key] = h
+}
+
+// RemoveHost drops a host (e.g. nothing answered on it).
+func (t *Topology) RemoveHost(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.Nodes, key)
 }
 
 func (t *Topology) GetHost(key string) (Host, bool) {

@@ -19,18 +19,18 @@ var (
 
 // MatrixEntry describes whether a tool is allowed under a mode/security pair.
 type MatrixEntry struct {
-	Allowed    bool
+	Allowed      bool
 	RequiresRoot bool
-	Notes      string
+	Notes        string
 }
 
 // Engine enforces MODE × SECURITY_LEVEL gating and freeze semantics.
 type Engine struct {
-	mu      sync.RWMutex
-	mode    models.ScanMode
-	security models.SecurityLevel
-	frozen  bool
-	matrix  map[models.ScanMode]map[models.SecurityLevel]map[models.Tool]MatrixEntry
+	mu         sync.RWMutex
+	mode       models.ScanMode
+	security   models.SecurityLevel
+	frozen     bool
+	matrix     map[models.ScanMode]map[models.SecurityLevel]map[models.Tool]MatrixEntry
 	hardBlocks map[string]bool
 }
 
@@ -40,9 +40,9 @@ func NewEngine(mode models.ScanMode, security models.SecurityLevel) (*Engine, er
 		return nil, err
 	}
 	e := &Engine{
-		mode:     mode,
-		security: security,
-		matrix:   defaultMatrix(),
+		mode:       mode,
+		security:   security,
+		matrix:     defaultMatrix(),
 		hardBlocks: defaultHardBlocks(mode, security),
 	}
 	return e, nil
@@ -50,9 +50,9 @@ func NewEngine(mode models.ScanMode, security models.SecurityLevel) (*Engine, er
 
 func defaultHardBlocks(mode models.ScanMode, security models.SecurityLevel) map[string]bool {
 	blocks := map[string]bool{
-		"syn_flood":       true,
-		"raw_socket_scan": mode == models.ModePassive,
-		"arp_spoof":       security != models.SecurityOffensive,
+		"syn_flood":        true,
+		"raw_socket_scan":  mode == models.ModePassive,
+		"arp_spoof":        security != models.SecurityOffensive,
 		"credential_spray": security == models.SecurityStrict,
 	}
 	if security == models.SecurityStrict {
@@ -78,7 +78,7 @@ func defaultMatrix() map[models.ScanMode]map[models.SecurityLevel]map[models.Too
 				models.ToolP0f:        allow(false, "passive fingerprinting"),
 				models.ToolGhostProbe: allow(false, "lightweight HTTP probe"),
 				models.ToolHTTPX:      allow(false, "HTTP service validation"),
-				models.ToolNaabu:      allow(true, "port discovery"),
+				models.ToolNaabu:      allow(false, "port discovery (TCP connect scan, no root)"),
 				models.ToolNuclei:     allow(false, "template scanning"),
 				models.ToolKatana:     allow(false, "web crawling"),
 				models.ToolPhaseX:     allow(true, "phase-x behavioural engine"),
