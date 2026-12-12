@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -50,11 +51,15 @@ type config struct {
 	EwnafBinary string
 	ScanMode    string
 	Security    string
+
+	// Internal ranges the scanner may target anyway (its own test lab).
+	AllowedPrivate    []*net.IPNet
+	allowedPrivateErr error
 }
 
 func loadConfig() config {
 	jobTimeout := mustDuration(getenv("JOB_TIMEOUT", "30m"))
-	return config{
+	cfg := config{
 		DBHost:         os.Getenv("DB_HOST"),
 		DBPort:         getenv("DB_PORT", "5432"),
 		DBName:         getenv("DB_NAME", "postgres"),
@@ -76,6 +81,8 @@ func loadConfig() config {
 		ScanMode:       getenv("SCAN_MODE", "standard"),
 		Security:       getenv("SECURITY", "STRICT"),
 	}
+	cfg.AllowedPrivate, cfg.allowedPrivateErr = parseAllowed(os.Getenv("ALLOWED_PRIVATE_TARGETS"))
+	return cfg
 }
 
 // validateConfig refuses to start with missing secrets or unsafe timings.
@@ -86,6 +93,9 @@ func validateConfig(cfg config) error {
 	}
 	if cfg.DBPassword == "" {
 		errs = append(errs, errors.New("DB_PASSWORD is required (set it in the environment, never in code)"))
+	}
+	if cfg.allowedPrivateErr != nil {
+		errs = append(errs, cfg.allowedPrivateErr)
 	}
 	if cfg.MaxAttempts < 1 {
 		errs = append(errs, errors.New("MAX_ATTEMPTS must be >= 1"))
@@ -197,6 +207,15 @@ func finishJob(ctx context.Context, db *sql.DB, cfg config, j *job, status, last
 	_, err := db.ExecContext(ctx,
 		fmt.Sprintf(`UPDATE %s SET status = $1, last_error = NULLIF($2, ''), claimed_by = NULL WHERE id = $3`, cfg.QueueTable),
 		finalStatus(status, j.Attempts, cfg.MaxAttempts), truncate(lastError, 1000), j.RowID,
+	)
+	return err
+}
+
+// rejectJob marks a job failed for good (no retry): its target is invalid.
+func rejectJob(ctx context.Context, db *sql.DB, cfg config, j *job, reason string) error {
+	_, err := db.ExecContext(ctx,
+		fmt.Sprintf(`UPDATE %s SET status = 'failed', last_error = $1, claimed_by = NULL WHERE id = $2`, cfg.QueueTable),
+		truncate(reason, 1000), j.RowID,
 	)
 	return err
 }
@@ -395,6 +414,16 @@ func processJob(ctx context.Context, db *sql.DB, cfg config, j *job, st *workerS
 	defer st.currentJob.Store(0)
 	slog.Info("processing job", "row_id", j.RowID, "job_id", j.JobID, "org_uid", j.OrgUID,
 		"org_ip", j.OrgIP, "attempt", j.Attempts, "max_attempts", cfg.MaxAttempts)
+
+	target, err := validateTarget(j.OrgIP, cfg.AllowedPrivate)
+	if err != nil {
+		slog.Warn("job rejected: invalid target", "row_id", j.RowID, "job_id", j.JobID, "error", err)
+		if statusErr := rejectJob(ctx, db, cfg, j, err.Error()); statusErr != nil {
+			slog.Error("failed to update status", "error", statusErr)
+		}
+		return
+	}
+	j.OrgIP = target
 
 	report, err := runScanner(ctx, cfg, j)
 	if err != nil {
